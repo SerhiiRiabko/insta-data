@@ -11,7 +11,9 @@ from a worker thread (`asyncio.to_thread`).
 import logging
 import re
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,31 @@ def chrome_major_version(binary: str = CHROME_BINARY) -> Optional[int]:
         return None
     match = re.search(r"(\d+)\.\d+\.\d+", out)
     return int(match.group(1)) if match else None
+
+
+# One real Chrome at a time. The orchestrator runs every store's scraper at
+# once, and two undetected-chromedriver launches in parallel patch the same
+# shared driver binary and kill each other's session ("Remote end closed
+# connection", then every later page fails) - seen on 2026-12-18 when АТБ
+# and Сільпо both needed it: АТБ got 1 category of 16. Holding this lock for
+# a whole store's scrape makes them run one after the other instead.
+_chrome_lock = threading.Lock()
+
+
+@contextmanager
+def real_chrome_session():
+    """`with real_chrome_session() as driver:` - waits for any other store's
+    real-Chrome scrape to finish, then yields a fresh driver and always
+    quits it."""
+    with _chrome_lock:
+        driver = open_driver()
+        try:
+            yield driver
+        finally:
+            try:
+                driver.quit()
+            except Exception as e:
+                logger.warning(f"Chrome did not quit cleanly: {e}")
 
 
 def open_driver():

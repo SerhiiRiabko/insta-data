@@ -143,11 +143,10 @@ class SilpoScraper(BaseScraper):
             return []
 
     def _scrape_real_chrome(self) -> List[ScrapedProduct]:
-        from app.services.scrapers.real_chrome import open_driver, wait_for
+        from app.services.scrapers.real_chrome import real_chrome_session, wait_for
 
         results: List[ScrapedProduct] = []
-        driver = open_driver()
-        try:
+        with real_chrome_session() as driver:  # one store at a time
             driver.set_page_load_timeout(self.timeout + 20)
             for slug, category in self.categories:
                 category_count = 0
@@ -171,8 +170,6 @@ class SilpoScraper(BaseScraper):
                     if len(labels) < MIN_ITEMS_FOR_NEXT_PAGE:
                         break
                 logger.info(f"[{self.name}] {slug}: {category_count} raw items (real Chrome)")
-        finally:
-            driver.quit()
         logger.info(f"[{self.name}] Real Chrome: {len(results)} products across {len(self.categories)} categories")
         return results
 
