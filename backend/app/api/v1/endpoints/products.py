@@ -757,22 +757,45 @@ async def get_price_matrix_cached(
     }
 
 
-async def refresh_prices_job(country: str = "ME") -> None:
+# One refresh per country at a time: the weekly job and the bot's
+# "🔄 Оновити ціни" must not run two scrapes (two headed Chromes) at once.
+_refresh_locks: dict[str, asyncio.Lock] = {}
+
+
+def refresh_running(country: str) -> bool:
+    lock = _refresh_locks.get(country)
+    return bool(lock and lock.locked())
+
+
+async def refresh_prices_job(country: str = "ME") -> dict:
     """
     Full scrape-and-persist cycle for the weekly scheduled job (see
-    app/main.py) - the same work /matrix-live does per-request, but awaited
-    directly rather than fire-and-forget, since a background scheduler job
-    has no HTTP response to protect from a slow Mongo write.
+    app/main.py) and the bot's admin refresh - the same work /matrix-live
+    does per-request, but awaited directly rather than fire-and-forget,
+    since there is no HTTP response to protect from a slow Mongo write.
 
     Runs once per country, scheduled separately (see app/main.py) so a
     slow/failing country's scrape can't delay or crash the other's job.
+    Returns {ok, products, stores: {name: count}, error, seconds} for the
+    caller to report; never raises.
     """
+    lock = _refresh_locks.setdefault(country, asyncio.Lock())
+    if lock.locked():
+        return {"ok": False, "error": "already_running", "products": 0, "stores": {}, "seconds": 0}
+    async with lock:
+        started = datetime.utcnow()
+        summary = await _refresh_prices(country)
+        summary["seconds"] = int((datetime.utcnow() - started).total_seconds())
+        return summary
+
+
+async def _refresh_prices(country: str) -> dict:
     try:
         logger.info(f"Scheduled price refresh ({country}): starting live scrape...")
         grouped, all_products = await _scrape_and_group_live(country)
         if not grouped and not all_products:
             logger.warning(f"Scheduled price refresh ({country}): scrape returned no products")
-            return
+            return {"ok": False, "error": "no_products", "products": 0, "stores": {}}
 
         stores = await get_stores_for_country(country)
         products = [_build_product_row(group, stores) for group in grouped]
@@ -780,7 +803,12 @@ async def refresh_prices_job(country: str = "ME") -> None:
         logger.info(f"Scheduled price refresh ({country}): persisted {len(products)} products")
     except Exception as e:
         logger.error(f"Scheduled price refresh ({country}) failed: {e}")
-        return
+        return {"ok": False, "error": str(e)[:300], "products": 0, "stores": {}}
+
+    per_store = {
+        store["name"]: sum(1 for p in products if i < len(p.get("prices") or []) and p["prices"][i] is not None)
+        for i, store in enumerate(stores)
+    }
 
     # New product names (new SKUs, renamed products) get translated right
     # after the refresh; everything seen before comes from the cache.
@@ -790,4 +818,5 @@ async def refresh_prices_job(country: str = "ME") -> None:
         await fill_translations(country)
     except Exception as e:
         logger.error(f"Post-refresh translation ({country}) failed: {e}")
+    return {"ok": True, "error": None, "products": len(products), "stores": per_store}
 

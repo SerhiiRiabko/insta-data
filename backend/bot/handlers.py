@@ -22,7 +22,8 @@ last); the state is the same list the website shows.
 
 callback_data prefixes: c country, l language, ss store pick, sa add to
 list, plan, buy Stars payment, lo open list, lt toggle list item, li invite,
-lx leave a list, lk/lg confirm link/login, pr admin decision on a card payment.
+lx leave a list, lk/lg confirm link/login, pr admin decision on a card payment,
+rf admin price refresh (/refresh: the API scrapes, then reports back here).
 """
 
 import html
@@ -798,6 +799,7 @@ async def on_payment_decision(callback: CallbackQuery, user: dict):
 
 ADMIN_HELP = (
     "Адмін-команди:\n"
+    "/refresh — оновити ціни (Україна або Чорногорія)\n"
     "/grant &lt;email | @username | tg_id&gt; [gold|compare] [місяців|forever] — видати тариф (за замовчуванням Gold на 1 місяць)\n"
     "/revoke &lt;email | @username | tg_id&gt; [gold|compare] — забрати тариф\n"
     "/pending — запити на оплату карткою\n"
@@ -805,11 +807,60 @@ ADMIN_HELP = (
     "/stats — статистика"
 )
 
+REFRESH_BUTTONS = [[
+    {"text": "🔄 🇺🇦 Україна", "callback_data": "rf:UA"},
+    {"text": "🔄 🇲🇪 Чорногорія", "callback_data": "rf:ME"},
+]]
+
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, user: dict):
     if admin_only(user):
-        await message.answer(ADMIN_HELP)
+        await message.answer(ADMIN_HELP, reply_markup=kb(REFRESH_BUTTONS))
+
+
+@router.message(Command("refresh"))
+async def cmd_refresh(message: Message, user: dict):
+    if admin_only(user):
+        await message.answer("Оновити ціни якої країни?", reply_markup=kb(REFRESH_BUTTONS))
+
+
+@router.callback_query(F.data.startswith("rf:"))
+async def on_refresh(callback: CallbackQuery, user: dict):
+    """The scrape runs in the API process (it has the scrapers' virtual
+    display and real Chrome); the API reports the result back here."""
+    if not admin_only(user):
+        await callback.answer("⛔", show_alert=True)
+        return
+    country = callback.data.split(":", 1)[1]
+    if country not in ("UA", "ME"):
+        await callback.answer()
+        return
+    import httpx
+
+    from app.services.auth_service import INTERNAL_TOKEN_HEADER, internal_token
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                f"{settings.backend_url.rstrip('/')}/api/v1/admin/refresh-prices",
+                json={"country": country, "notify_chat_id": callback.from_user.id},
+                headers={INTERNAL_TOKEN_HEADER: internal_token()},
+            )
+    except httpx.HTTPError as e:
+        logger.warning(f"Refresh request failed: {e}")
+        await callback.answer("⚠️ Сервер не відповідає", show_alert=True)
+        return
+    label = "🇺🇦 Україна" if country == "UA" else "🇲🇪 Чорногорія"
+    if response.status_code == 409:
+        await callback.answer(f"Оновлення ({label}) вже йде — дочекайтеся звіту.", show_alert=True)
+        return
+    if response.status_code != 200:
+        await callback.answer(f"⚠️ Помилка {response.status_code}", show_alert=True)
+        return
+    await callback.answer()
+    duration = "до ~10 хвилин" if country == "UA" else "~1 хвилину"
+    await callback.message.answer(f"⏳ Оновлюю ціни ({label}) — це займе {duration}. Напишу, коли завершиться.")
 
 
 @router.message(Command("grant"))

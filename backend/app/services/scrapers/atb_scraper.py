@@ -19,8 +19,8 @@ What DOES pass: undetected-chromedriver (Selenium-based) in *headed* mode -
 `--headless=new` still gets blocked, but a real (non-headless) Chrome
 window clears the challenge in a few seconds every time tested. The
 production VPS has no physical display, so this runs against a permanent
-virtual one instead: `Xvfb :99` under supervisord (see xvfb.conf) with
-`DISPLAY=:99` set on the backend service's environment. Selenium is
+virtual one instead: `Xvfb :99` as the pm2 process `xvfb`, with
+`DISPLAY=:99` in `insta-data-backend`'s environment (see real_chrome.py). Selenium is
 synchronous, so the whole call runs in a worker thread via
 `asyncio.to_thread` to avoid blocking the event loop.
 
@@ -36,6 +36,7 @@ import re
 from typing import List, Optional
 
 from app.services.base_scraper import BaseScraper, ScrapedProduct
+from app.services.scrapers.real_chrome import open_driver
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +64,6 @@ CATEGORIES = [
 ]
 
 NAME_RE = re.compile(r"^Купити\s+(.+?)\s+у\s+АТБ\s*Market$", re.IGNORECASE)
-
-# undetected-chromedriver auto-detects the installed Chrome/Chromium's major
-# version to fetch a matching chromedriver, but the snap-packaged chromium
-# on this VPS reports a version its patcher can't parse reliably - pinning
-# both explicitly avoids a silent mismatch.
-CHROME_BINARY = "/usr/bin/chromium-browser"
-CHROME_MAJOR_VERSION = 151
 
 
 class AtbScraper(BaseScraper):
@@ -100,16 +94,8 @@ class AtbScraper(BaseScraper):
             return []
 
     def _scrape_sync(self) -> List[ScrapedProduct]:
-        import undetected_chromedriver as uc
-
         results: List[ScrapedProduct] = []
-        options = uc.ChromeOptions()
-        options.add_argument("--window-size=1366,768")
-        driver = uc.Chrome(
-            options=options,
-            browser_executable_path=CHROME_BINARY,
-            version_main=CHROME_MAJOR_VERSION,
-        )
+        driver = open_driver()  # headed Chromium on Xvfb, see real_chrome.py
         try:
             driver.set_page_load_timeout(self.timeout)
             for slug, category in self.categories:
