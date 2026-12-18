@@ -285,6 +285,50 @@ async def test_stars_offer_and_admin_approves_site_card_request(env):
     assert any(m == "sendMessage" and p["chat_id"] == CHAT_ID and "підтверджено" in p["text"] for m, p in raw)
 
 
+async def test_admin_price_refresh_button(env, monkeypatch):
+    import httpx
+
+    from app.services.auth_service import INTERNAL_TOKEN_HEADER, internal_token
+
+    session = env["session"]
+    posted = []
+
+    async def fake_post(self, url, json=None, headers=None, **kwargs):
+        posted.append((url, json, headers))
+        return httpx.Response(409 if len(posted) > 1 else 200, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    await say(env, "/start")
+    await say(env, "/start", uid=ADMIN_ID, username="boss_admin")
+
+    await say(env, "/refresh")  # not an admin: silently ignored
+    assert not any("Оновити ціни" in m.text for m in session.of(SendMessage))
+    await press(env, "rf:UA", message_id=1)
+    assert session.of(AnswerCallbackQuery)[-1].text == "⛔" and not posted
+
+    await say(env, "/admin", uid=ADMIN_ID, username="boss_admin")
+    assert {b.callback_data for b in buttons(session.of(SendMessage)[-1])} == {"rf:UA", "rf:ME"}
+    await press(env, "rf:UA", message_id=1, uid=ADMIN_ID, username="boss_admin")
+    url, body, headers = posted[0]
+    assert url.endswith("/api/v1/admin/refresh-prices")
+    assert body == {"country": "UA", "notify_chat_id": ADMIN_ID}
+    assert headers[INTERNAL_TOKEN_HEADER] == internal_token()
+    assert "Оновлюю ціни (🇺🇦 Україна)" in session.of(SendMessage)[-1].text
+
+    await press(env, "rf:UA", message_id=1, uid=ADMIN_ID, username="boss_admin")
+    assert "вже йде" in session.of(AnswerCallbackQuery)[-1].text
+
+
+def test_refresh_report_and_internal_token():
+    from app.api.v1.endpoints.admin import refresh_report
+
+    ok = refresh_report("UA", {"ok": True, "products": 812, "stores": {"АТБ": 300, "Novus": 0}, "seconds": 425})
+    assert ok.startswith("✅ Ціни (🇺🇦 Україна) оновлено за 7 хв 5 с: 812 товарів.")
+    assert "✅ АТБ: 300" in ok and "⚠️ Novus: 0" in ok
+    failed = refresh_report("ME", {"ok": False, "error": "no_products", "seconds": 3})
+    assert failed == "❌ Ціни (🇲🇪 Чорногорія) не оновлено: жоден магазин не віддав товарів. (0 хв 3 с)"
+
+
 async def test_admin_grant_command_and_link_confirmation(env):
     db, session = env["db"], env["session"]
     await say(env, "/start")

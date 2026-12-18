@@ -8,6 +8,11 @@ the page fine every time. Most likely a TLS/JA3 fingerprint check rather than
 a header check (no Cloudflare interstitial page is shown, unlike АТБ) -
 either way, Playwright is what actually works, so that's what this uses.
 
+Since ~2026-11 silpo.ua answers the VPS's headless Playwright with a
+Cloudflare "Just a moment..." challenge (403) too. On that, the scraper
+switches to a real headed Chrome (real_chrome.py, the АТБ approach), which
+clears it in a few seconds.
+
 Each product card's link has a rich, human-readable `aria-label` with all the
 pricing info baked in - two formats observed:
   - On promo:    "<name>, <weight>, стара ціна <old> гривень, знижка <pct>%, нова ціна <new> гривень"
@@ -17,6 +22,7 @@ Silpo's internal `sf-ecom-api.silpo.ua` branch-scoped JSON API, which returns
 category metadata but not a confirmed product-listing shape.
 """
 
+import asyncio
 import logging
 import re
 from typing import List, Optional
@@ -86,6 +92,20 @@ USER_AGENT = (
 )
 
 
+CARD_SELECTOR = "a.product-card__link[aria-label]"
+EXTRACT_JS = """
+(elements) => elements.map(el => ({
+    label: el.getAttribute('aria-label'),
+    href: el.getAttribute('href'),
+    img: el.querySelector('img') ? el.querySelector('img').getAttribute('src') : null,
+}))
+"""
+# The same extraction for Selenium's execute_script.
+EXTRACT_JS_SELENIUM = (
+    f"return ({EXTRACT_JS})(Array.from(document.querySelectorAll('{CARD_SELECTOR}')));"
+)
+
+
 class SilpoScraper(BaseScraper):
     """Scrapes real grocery prices from silpo.ua (Ukraine)."""
 
@@ -102,11 +122,65 @@ class SilpoScraper(BaseScraper):
         return []  # Blocked (HTTP 403) - see module docstring.
 
     async def scrape_with_playwright(self) -> List[ScrapedProduct]:
+        """Headless Playwright first; once silpo.ua answers with a Cloudflare
+        challenge (it does for the VPS since ~2026-11), the real headed
+        Chrome of real_chrome.py, which clears it like a person would."""
         try:
-            from playwright.async_api import async_playwright
-        except ImportError:
-            logger.warning(f"[{self.name}] Playwright not installed, skipping")
+            results, challenged = await self._scrape_playwright()
+        except Exception as e:
+            logger.warning(f"[{self.name}] Playwright failed: {e}")
+            results, challenged = [], True
+        if not challenged:
+            return results
+        # The challenge can hit mid-way (page 1 loads, page 2 doesn't): a
+        # partial Playwright result is dropped and the whole catalog is
+        # scraped again in the real browser.
+        logger.info(f"[{self.name}] Cloudflare challenge - switching to a real Chrome ({len(results)} partial results dropped)")
+        try:
+            return await asyncio.to_thread(self._scrape_real_chrome)
+        except Exception as e:
+            logger.error(f"[{self.name}] Real-Chrome scrape failed: {e}")
             return []
+
+    def _scrape_real_chrome(self) -> List[ScrapedProduct]:
+        from app.services.scrapers.real_chrome import open_driver, wait_for
+
+        results: List[ScrapedProduct] = []
+        driver = open_driver()
+        try:
+            driver.set_page_load_timeout(self.timeout + 20)
+            for slug, category in self.categories:
+                category_count = 0
+                for page_num in range(1, MAX_PAGES_PER_CATEGORY + 1):
+                    url = f"{self.base_url}/category/{slug}" + (f"?page={page_num}" if page_num > 1 else "")
+                    try:
+                        driver.get(url)
+                        if not wait_for(driver, CARD_SELECTOR, timeout=25):
+                            break
+                        labels = driver.execute_script(EXTRACT_JS_SELENIUM) or []
+                    except Exception as e:
+                        logger.warning(f"[{self.name}] Failed to load {url}: {e}")
+                        break
+                    if not labels:
+                        break
+                    for item in labels:
+                        product = self._parse_item(item, category)
+                        if product:
+                            results.append(product)
+                    category_count += len(labels)
+                    if len(labels) < MIN_ITEMS_FOR_NEXT_PAGE:
+                        break
+                logger.info(f"[{self.name}] {slug}: {category_count} raw items (real Chrome)")
+        finally:
+            driver.quit()
+        logger.info(f"[{self.name}] Real Chrome: {len(results)} products across {len(self.categories)} categories")
+        return results
+
+    async def _scrape_playwright(self) -> tuple[List[ScrapedProduct], bool]:
+        """(products, hit a Cloudflare challenge)."""
+        from playwright.async_api import async_playwright
+
+        from app.services.scrapers.real_chrome import is_challenge
 
         results: List[ScrapedProduct] = []
         async with async_playwright() as p:
@@ -124,17 +198,11 @@ class SilpoScraper(BaseScraper):
                                 # fail too.
                                 page = await browser.new_page(user_agent=USER_AGENT)
                             await page.goto(url, timeout=self.timeout * 1000, wait_until="domcontentloaded")
-                            await page.wait_for_selector("a.product-card__link[aria-label]", timeout=15000)
-                            labels = await page.eval_on_selector_all(
-                                "a.product-card__link[aria-label]",
-                                """
-                                (elements) => elements.map(el => ({
-                                    label: el.getAttribute('aria-label'),
-                                    href: el.getAttribute('href'),
-                                    img: el.querySelector('img') ? el.querySelector('img').getAttribute('src') : null,
-                                }))
-                                """,
-                            )
+                            if is_challenge(await page.title()):
+                                logger.info(f"[{self.name}] Cloudflare challenge on {url}")
+                                return results, True
+                            await page.wait_for_selector(CARD_SELECTOR, timeout=15000)
+                            labels = await page.eval_on_selector_all(CARD_SELECTOR, EXTRACT_JS)
                         except Exception as e:
                             logger.warning(f"[{self.name}] Failed to load {url}: {e}")
                             break
@@ -155,7 +223,7 @@ class SilpoScraper(BaseScraper):
                 await browser.close()
 
         logger.info(f"[{self.name}] Playwright: {len(results)} products across {len(self.categories)} categories")
-        return results
+        return results, False
 
     def _parse_item(self, item: dict, category: str) -> Optional[ScrapedProduct]:
         label = (item.get("label") or "").strip()

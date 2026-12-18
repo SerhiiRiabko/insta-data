@@ -768,7 +768,12 @@ docker-compose down -v
     - **Бот**: `/lists` — свої + спільні (👥 «від @owner»); відкритий список стає «активним» — туди йдуть ➕ з пошуку, зокрема ➕ під відповіддю одного магазину для безкоштовних учасників. Сайт: сторінка списку — пошук «додати товар» будь-якою мовою, ✕ для видалення, учасники, «Запросити через Telegram», автосинхронізація кожні 15 с.
     - **Тести**: +4 (міжмовний пошук з кешем, доступ/запрошення/членство, злиття, бот: запрошення → вступ → заповнення з пошуку одного магазину → вихід). У тестах ШІ-переклад запиту застаблено. Браузер (локально, Edge): «Milch» на ME/ukr знаходить молоко; список очима власника, учасника (390px), стороннього і гостя.
 
+41. **Падіння MongoDB, полагоджені українські скрапери, кнопка «Оновити ціни» в боті** (2026-12-18).
+    - **MongoDB на Contabo лежала з 2026-12-09** (`FileStreamFailed` при записі FTDC `diagnostic.data/metrics.interim.temp`, найімовірніше — тимчасово закінчився диск); systemd її не перезапускав, бот 9 днів падав на `init_mongo_db` (5463 рестарти pm2), сайт віддавав помилки. Піднято вручну, додано `/etc/systemd/system/mongod.service.d/restart.conf` (`Restart=on-failure`, `RestartSec=10`).
+    - **Ціни UA на сервері не оновлювались з 2026-08-31**: (1) немає браузера `chromium-1091` для `playwright==1.40` → `venv/bin/python -m playwright install chromium`; (2) Xvfb і `DISPLAY` для АТБ зникли (у серпні були під supervisord, тепер сервер на pm2) → pm2-процес `xvfb` (`Xvfb :99 -screen 0 1366x768x24 -nolisten tcp`) + `DISPLAY=:99` у `insta-data-backend` (`pm2 save`); (3) snap-Chromium оновився до 159, а версія для undetected-chromedriver була пінена 151 → тепер `real_chrome.chrome_major_version()` читає `chromium-browser --version`. (4) **Сільпо тепер теж за Cloudflare** («Just a moment…», 403 для headless): `silpo_scraper` при виклику перевірки (навіть на 2-й сторінці) відкидає часткове й збирає все через справжній headed Chrome (`scrapers/real_chrome.py`, спільний з АТБ). (5) **Novus** віддає «Attention Required» (блок IP сервера на рівні WAF) — браузером не обходиться, лишається без цін. Varus і Фора працюють через Playwright.
+    - **Бот, адмін**: `/refresh` і кнопки в `/admin` → `rf:UA|ME` → бот кличе `POST /api/v1/admin/refresh-prices` (авторизація — `X-Internal-Token`, HMAC від `SECRET_KEY`, бо адмін бота з `ADMIN_TELEGRAM_USERNAMES` може не мати сесії сайту). Скрап іде в процесі API (там Xvfb/Chrome), по завершенні API шле в Telegram звіт: кількість товарів по кожному магазину, час. `refresh_prices_job` тепер повертає підсумок і має lock на країну — тижневий запуск і кнопка не скраплять одночасно (409 `already_running`).
+
 ---
 
-**Остання оновлена:** 2026-11-21
+**Остання оновлена:** 2026-12-18
 **Автор:** Serhii Riabko

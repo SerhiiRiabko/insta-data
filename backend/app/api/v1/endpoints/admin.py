@@ -7,6 +7,7 @@ Replaces the Phase 4.4 free/simple/pro list-limit tiers: the paid plans
 """
 
 import asyncio
+import html
 import logging
 from datetime import datetime
 from typing import Optional
@@ -15,7 +16,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.database.mongodb import get_mongo_db
-from app.services.auth_service import require_admin
+from app.services import telegram_api
+from app.services.auth_service import require_admin, require_admin_or_internal
 from app.services.payment_notifications import describe_user, notify_request_decided
 from app.services.subscription_service import (
     PAID_PLANS,
@@ -256,3 +258,56 @@ async def translation_status(_admin: dict = Depends(require_admin)):
             },
         }
     return result
+
+
+# --- price refresh (the bot's "🔄 Оновити ціни") -------------------------------
+
+class RefreshPricesRequest(BaseModel):
+    country: str
+    # Telegram chat to report the result to when the scrape is done.
+    notify_chat_id: Optional[int] = None
+
+
+_refresh_tasks: set = set()
+COUNTRY_LABEL = {"UA": "🇺🇦 Україна", "ME": "🇲🇪 Чорногорія"}
+
+
+def refresh_report(country: str, summary: dict) -> str:
+    label = COUNTRY_LABEL.get(country, country)
+    minutes = f"{summary.get('seconds', 0) // 60} хв {summary.get('seconds', 0) % 60} с"
+    if not summary.get("ok"):
+        reason = {
+            "no_products": "жоден магазин не віддав товарів",
+            "already_running": "вже йде інше оновлення цієї країни",
+        }.get(summary.get("error"), summary.get("error") or "невідома помилка")
+        return f"❌ Ціни ({label}) не оновлено: {html.escape(reason)}. ({minutes})"
+    stores = "\n".join(
+        f"{'✅' if count else '⚠️'} {html.escape(name)}: {count}" for name, count in (summary.get("stores") or {}).items()
+    )
+    return f"✅ Ціни ({label}) оновлено за {minutes}: {summary['products']} товарів.\n{stores}"
+
+
+async def _run_refresh(country: str, chat_id: Optional[int]) -> None:
+    from app.api.v1.endpoints.products import refresh_prices_job
+
+    summary = await refresh_prices_job(country)
+    if chat_id:
+        await telegram_api.send_message(chat_id, refresh_report(country, summary))
+
+
+@router.post("/refresh-prices")
+async def refresh_prices(payload: RefreshPricesRequest, _admin: dict = Depends(require_admin_or_internal)):
+    """Starts a full scrape of one country in the background (the same job
+    as the weekly schedule) and reports the per-store result to
+    `notify_chat_id` in Telegram. UA takes several minutes (real Chrome for
+    АТБ/Сільпо)."""
+    from app.api.v1.endpoints.products import refresh_running
+
+    if payload.country not in ("ME", "UA"):
+        raise HTTPException(status_code=400, detail="Unknown country")
+    if refresh_running(payload.country):
+        raise HTTPException(status_code=409, detail="already_running")
+    task = asyncio.create_task(_run_refresh(payload.country, payload.notify_chat_id))
+    _refresh_tasks.add(task)
+    task.add_done_callback(_refresh_tasks.discard)
+    return {"status": "started"}

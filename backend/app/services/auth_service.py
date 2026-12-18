@@ -90,3 +90,25 @@ async def require_admin(request: Request) -> dict:
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
+
+
+INTERNAL_TOKEN_HEADER = "X-Internal-Token"
+
+
+def internal_token() -> str:
+    """Proof that a request comes from our own bot process (same server,
+    same SECRET_KEY) - the bot's admins are checked by the bot itself and
+    may have no site session (ADMIN_TELEGRAM_USERNAMES)."""
+    import hashlib
+    import hmac
+
+    return hmac.new(settings.secret_key.encode(), b"insta-data-internal", hashlib.sha256).hexdigest()
+
+
+async def require_admin_or_internal(request: Request) -> dict:
+    import hmac
+
+    token = request.headers.get(INTERNAL_TOKEN_HEADER)
+    if token and hmac.compare_digest(token, internal_token()):
+        return {"_id": "internal", "is_admin": True}
+    return await require_admin(request)
