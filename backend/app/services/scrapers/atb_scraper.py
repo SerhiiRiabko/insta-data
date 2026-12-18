@@ -36,7 +36,7 @@ import re
 from typing import List, Optional
 
 from app.services.base_scraper import BaseScraper, ScrapedProduct
-from app.services.scrapers.real_chrome import open_driver
+from app.services.scrapers.real_chrome import real_chrome_session
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +95,8 @@ class AtbScraper(BaseScraper):
 
     def _scrape_sync(self) -> List[ScrapedProduct]:
         results: List[ScrapedProduct] = []
-        driver = open_driver()  # headed Chromium on Xvfb, see real_chrome.py
-        try:
+        # Headed Chromium on Xvfb, one store at a time - see real_chrome.py.
+        with real_chrome_session() as driver:
             driver.set_page_load_timeout(self.timeout)
             for slug, category in self.categories:
                 url = f"{self.base_url}/catalog/{slug}"
@@ -117,8 +117,6 @@ class AtbScraper(BaseScraper):
                         results.append(product)
                         count += 1
                 logger.info(f"[{self.name}] {slug}: {count} products ({len(items)} raw cards)")
-        finally:
-            driver.quit()
 
         logger.info(f"[{self.name}] Selenium: {len(results)} products across {len(self.categories)} categories")
         return results
